@@ -1,0 +1,28 @@
+kind = "web"
+previewPath = "/"
+title = "SHAKIL-BOT-HOSTING"
+description = "A bot hosting dashboard for configuring, deploying, monitoring, and managing Messenger and Telegram bots."
+version = "1.0.0"
+id = "artifacts/shakil-bot"
+router = "path"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 24897
+
+[services.development]
+run = "pnpm --filter @workspace/shakil-bot run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/shakil-bot", "run", "build" ]
+serve = "static"
+publicDir = "artifacts/shakil-bot/dist/public"
+
+[[services.production.rewrites]]
+from = "/*"
+to = "/index.html"
+
+[services.env]
+PORT = "24897"
+BASE_PATH = "/"

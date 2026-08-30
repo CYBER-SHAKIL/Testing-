@@ -1,0 +1,282 @@
+Create a complete production-ready web hosting platform called:
+
+🚀 SHAKIL BOT HOSTING
+
+Purpose:
+Users can import, customize, and deploy Messenger/Goat Bots directly from the website.
+
+====================================================
+MAIN FEATURES
+====================================================
+
+1. Dashboard
+- Modern glassmorphism UI
+- Animated gradient background
+- Real-time statistics
+- User profile
+- Total bots
+- Active bots
+- Deployments
+- CPU/RAM usage
+
+2. GitHub Integration
+Connect directly with:
+
+https://github.com/CYBER-SHAKIL/Amar_Bot
+
+Users can:
+
+✓ Fork project
+✓ Clone project
+✓ Rename bot
+✓ Change prefix
+✓ Change owner name
+✓ Change bot name
+✓ Edit config.json
+✓ Deploy directly
+
+Without touching source code manually.
+
+====================================================
+BOT CREATOR SYSTEM
+====================================================
+
+When user clicks "Create Bot":
+
+Show form:
+
+Bot Name
+Prefix
+Owner Name
+Facebook AppState
+Admin UID
+Language
+
+After submit:
+
+Automatically create a private copy of Amar_Bot.
+
+Replace:
+
+BOT_NAME
+PREFIX
+OWNER_NAME
+ADMIN_UID
+
+inside all required files.
+
+Generate unique bot instance.
+
+====================================================
+DEPLOY SYSTEM
+====================================================
+
+Deploy page should work similar to Railway.
+
+Options:
+
+Deploy to Railway
+Deploy to Render
+Deploy to Replit
+
+Deployment wizard:
+
+Step 1:
+Import Repository
+
+Step 2:
+Configure Environment Variables
+
+Step 3:
+Install Dependencies
+
+Step 4:
+Build
+
+Step 5:
+Deploy
+
+Show progress in real time.
+
+====================================================
+REALTIME LOG CONSOLE
+====================================================
+
+Not fake logs.
+
+Use WebSocket.
+
+Show:
+
+npm install logs
+build logs
+runtime logs
+errors
+
+Auto-scroll enabled.
+
+Terminal style UI.
+
+====================================================
+MY BOTS PAGE
+====================================================
+
+Show REAL bots only.
+
+Each card:
+
+Bot Name
+Prefix
+Status
+
+Buttons:
+
+Start
+Stop
+Restart
+View Logs
+Delete
+
+Realtime status updates.
+
+====================================================
+FILE MANAGER
+====================================================
+
+Users can edit:
+
+commands/
+events/
+config.json
+package.json
+
+Built-in Monaco Editor.
+
+Dark theme.
+
+Auto save.
+
+====================================================
+ARCHITECTURE PAGE
+====================================================
+
+Create architecture section like README tree:
+
+Render Server
+│
+├── server.js
+├── botManager.js
+├── botRunner.js
+│
+├── firebase/
+│   ├── index.js
+│   └── userService.js
+│
+├── api/
+│   ├── routes/
+│   └── controllers/
+│
+├── Script/
+│   ├── commands/
+│   └── events/
+│
+├── includes/
+├── languages/
+└── utils/
+
+Display beautifully using code block UI.
+
+====================================================
+PROFILE SECTION
+====================================================
+
+Animated profile picture ring.
+
+User avatar.
+
+Online indicator.
+
+====================================================
+THEME SYSTEM
+====================================================
+
+Add:
+
+Dark Mode
+Light Mode
+
+Theme saved automatically.
+
+====================================================
+DATABASE
+====================================================
+
+Use Firebase.
+
+Collections:
+
+users
+bots
+deployments
+logs
+
+====================================================
+SECURITY
+====================================================
+
+JWT Authentication
+Rate Limiting
+Encrypted Secrets
+Protected API
+
+====================================================
+TECH STACK
+====================================================
+
+Frontend:
+Next.js
+TailwindCSS
+Framer Motion
+
+Backend:
+Node.js
+Express
+
+Database:
+Firebase
+
+Realtime:
+Socket.io
+
+Editor:
+Monaco
+
+====================================================
+BRANDING
+====================================================
+
+Title:
+SHAKIL BOT HOSTING
+
+Footer:
+
+Developed by
+𝗦𝗛𝗔𝗞𝗜𝗟-𝗛𝗢𝗦𝗦𝗘𝗡
+
+====================================================
+FINAL REQUIREMENTS
+====================================================
+
+Generate:
+✓ Full frontend
+✓ Full backend
+✓ API routes
+✓ Firebase integration
+✓ GitHub integration
+✓ Realtime deployment logs
+✓ Railway-style deploy system
+✓ Responsive mobile UI
+✓ README.md
+✓ Folder architecture diagram
+
+Code must be production-ready.

@@ -1,27 +1,30 @@
-import { Router } from "express";
+import { Router, type RequestHandler } from "express";
 import { db } from "@workspace/db";
-import { bots, deployments } from "@workspace/db/schema";
-import { eq } from "drizzle-orm";
+import { bots, deployments, deploymentLogs } from "@workspace/db/schema";
+import { and, desc, eq } from "drizzle-orm";
 import { emitBotStatus } from "../lib/socket.js";
+import { restartBot, removeBotInstance, startBot, stopBot } from "../lib/runner.js";
 
 const router = Router();
 
 const OWNER_SECRET = process.env["OWNER_SECRET"] ?? "shakil-owner-2024";
 
 // Middleware: verify admin token
-function requireAdmin(req: Parameters<Parameters<typeof router.use>[0]>[0], res: Parameters<Parameters<typeof router.use>[0]>[1], next: Parameters<Parameters<typeof router.use>[0]>[2]) {
+const requireAdmin: RequestHandler = (req, res, next) => {
   const token = req.headers["x-admin-token"] as string | undefined;
   if (!token || token !== OWNER_SECRET) {
-    return res.status(403).json({ error: "Unauthorized. Invalid owner token." });
+    res.status(403).json({ error: "Unauthorized. Invalid owner token." });
+    return;
   }
   next();
-}
+};
 
 // Verify owner secret and get token
-router.post("/admin/verify", (req, res) => {
+router.post("/admin/verify", (req, res): void => {
   const { secret } = req.body as { secret?: string };
   if (!secret || secret !== OWNER_SECRET) {
-    return res.status(401).json({ error: "Invalid secret key." });
+    res.status(401).json({ error: "Invalid secret key." });
+    return;
   }
   res.json({ token: OWNER_SECRET, success: true });
 });
@@ -33,39 +36,56 @@ router.get("/admin/bots", requireAdmin, async (_req, res) => {
 });
 
 // Admin action on ANY bot
-router.post("/admin/bots/:id/action", requireAdmin, async (req, res) => {
-  const botId = parseInt(req.params.id);
+router.post("/admin/bots/:id/action", requireAdmin, async (req, res): Promise<void> => {
+  const botId = parseInt(String(req.params.id), 10);
   const { action } = req.body as { action: "start" | "stop" | "restart" };
 
   const [bot] = await db.select().from(bots).where(eq(bots.id, botId));
-  if (!bot) return res.status(404).json({ error: "Bot not found" });
+  if (!bot) {
+    res.status(404).json({ error: "Bot not found" });
+    return;
+  }
 
+  if (!["start", "stop", "restart"].includes(action)) {
+    res.status(400).json({ error: "Unknown action" });
+    return;
+  }
+  const writer = async (level: "info" | "msg" | "warn" | "err" | "success", message: string) => {
+    const [latest] = await db
+      .select({ id: deployments.id })
+      .from(deployments)
+      .where(and(eq(deployments.botId, botId), eq(deployments.sessionId, bot.sessionId)))
+      .orderBy(desc(deployments.startedAt))
+      .limit(1);
+    if (latest) await db.insert(deploymentLogs).values({ deploymentId: latest.id, level, message });
+  };
   if (action === "stop") {
-    await db.update(bots).set({ status: "offline" }).where(eq(bots.id, botId));
-    emitBotStatus(bot.sessionId, botId, "offline");
-    return res.json({ success: true, status: "offline" });
+    await stopBot(bot, writer);
+    res.json({ success: true, status: "offline" });
+    return;
   }
-
-  if (action === "start" || action === "restart") {
-    await db.update(bots).set({ status: "restarting" }).where(eq(bots.id, botId));
-    emitBotStatus(bot.sessionId, botId, "restarting");
-    setTimeout(async () => {
-      await db.update(bots).set({ status: "online", lastActive: new Date() }).where(eq(bots.id, botId));
-      emitBotStatus(bot.sessionId, botId, "online");
-    }, 2000 + Math.random() * 1000);
-    return res.json({ success: true, status: "restarting" });
-  }
-
-  res.status(400).json({ error: "Unknown action" });
+  await db.update(bots).set({ status: "restarting" }).where(eq(bots.id, botId));
+  emitBotStatus(bot.sessionId, botId, "restarting");
+  const operation = action === "restart" ? restartBot(bot, writer) : startBot(bot, writer);
+  void operation.catch(() => undefined);
+  res.json({ success: true, status: "restarting" });
 });
 
 // Admin delete ANY bot (permanent — no recovery)
-router.delete("/admin/bots/:id", requireAdmin, async (req, res) => {
-  const botId = parseInt(req.params.id);
+router.delete("/admin/bots/:id", requireAdmin, async (req, res): Promise<void> => {
+  const botId = parseInt(String(req.params.id), 10);
   const [bot] = await db.select().from(bots).where(eq(bots.id, botId));
-  if (!bot) return res.status(404).json({ error: "Bot not found" });
+  if (!bot) {
+    res.status(404).json({ error: "Bot not found" });
+    return;
+  }
 
+  await removeBotInstance(bot);
   // Delete deployments first (FK constraint)
+  const botDeployments = await db.select({ id: deployments.id }).from(deployments).where(eq(deployments.botId, botId));
+  for (const deployment of botDeployments) {
+    await db.delete(deploymentLogs).where(eq(deploymentLogs.deploymentId, deployment.id));
+  }
   await db.delete(deployments).where(eq(deployments.botId, botId));
   await db.delete(bots).where(eq(bots.id, botId));
   emitBotStatus(bot.sessionId, botId, "deleted");

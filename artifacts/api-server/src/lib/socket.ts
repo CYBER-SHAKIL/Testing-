@@ -47,3 +47,18 @@ export function emitBotStatus(sessionId: string, botId: number, status: string) 
   if (!io) return;
   io.to(`session:${sessionId}`).emit("bot:status", { botId, status });
 }
+
+export function emitBotLog(
+  sessionId: string,
+  botId: number,
+  level: "info" | "msg" | "warn" | "err" | "success",
+  message: string,
+) {
+  if (!io) return;
+  io.to(`session:${sessionId}`).emit("bot:log", {
+    botId,
+    level,
+    text: message,
+    ts: new Date().toISOString(),
+  });
+}

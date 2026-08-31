@@ -5,10 +5,13 @@ import { z } from "zod";
 const router = Router();
 
 // Validate a GitHub repo URL (no auth needed for public repos)
-router.post("/github/validate-repo", async (req, res) => {
+router.post("/github/validate-repo", async (req, res): Promise<void> => {
   const schema = z.object({ repoUrl: z.string().min(5) });
   const parsed = schema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: "Repo URL required" });
+  if (!parsed.success) {
+    res.status(400).json({ error: "Repo URL required" });
+    return;
+  }
 
   try {
     const info = await validateRepoUrl(parsed.data.repoUrl);

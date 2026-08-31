@@ -7,6 +7,7 @@ import {
   generateRenderDeployUrl,
 } from "../lib/github.js";
 import { emitDeployLog, emitBotStatus } from "../lib/socket.js";
+import { startBot } from "../lib/runner.js";
 import { z } from "zod";
 
 const router = Router();
@@ -24,9 +25,12 @@ async function log(
 }
 
 // ── POST /deploy/repo — deploy from a GitHub repo URL (no auth needed for public repos)
-router.post("/deploy/repo", async (req, res) => {
+router.post("/deploy/repo", async (req, res): Promise<void> => {
   const sessionId = req.headers["x-session-id"] as string;
-  if (!sessionId) return res.status(400).json({ error: "Session ID required" });
+  if (!sessionId) {
+    res.status(400).json({ error: "Session ID required" });
+    return;
+  }
 
   const schema = z.object({
     repoUrl: z.string().min(5, "Repo URL required"),
@@ -41,7 +45,8 @@ router.post("/deploy/repo", async (req, res) => {
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
     const msg = parsed.error.issues[0]?.message ?? "Invalid data";
-    return res.status(400).json({ error: msg });
+    res.status(400).json({ error: msg });
+    return;
   }
 
   const { repoUrl, botName, prefix, ownerName, adminUid, appstate, language } = parsed.data;
@@ -97,30 +102,26 @@ router.post("/deploy/repo", async (req, res) => {
       if (adminUid) await log(sessionId, deploy.id, "msg", `[BUILD] ✔ ADMIN_UID = "${adminUid}"`);
       if (ownerName) await log(sessionId, deploy.id, "msg", `[BUILD] ✔ OWNER     = "${ownerName}"`);
 
-      await log(sessionId, deploy.id, "info", `[DEPLOY] Building Render deploy package...`);
+      await log(sessionId, deploy.id, "info", `[DEPLOY] Creating bot instance and starting the real runner...`);
       if (appstate?.trim()) {
         await log(sessionId, deploy.id, "msg", `[BUILD] ✔ Appstate detected — auto-login enabled`);
         await log(sessionId, deploy.id, "msg", `[BUILD]   Set APPSTATE env var in Render dashboard with this value.`);
       }
 
       const renderUrl = generateRenderDeployUrl(repoInfo.htmlUrl);
-
-      await log(sessionId, deploy.id, "msg", `[RUN] Auto-reconnect:  ENABLED`);
-      await log(sessionId, deploy.id, "msg", `[RUN] Session guard:   ACTIVE`);
-      await log(sessionId, deploy.id, "msg", `[RUN] Keep-alive ping: EVERY 5 min`);
-      await log(sessionId, deploy.id, "success", `════════════════════════════════════`);
-      await log(sessionId, deploy.id, "success", `🟢 READY TO DEPLOY`);
-      await log(sessionId, deploy.id, "success", `Repo   → ${repoInfo.htmlUrl}`);
-      await log(sessionId, deploy.id, "success", `Render → ${renderUrl}`);
-      await log(sessionId, deploy.id, "success", `════════════════════════════════════`);
-
-      // Update bot and deployment records
-      await db.update(bots).set({
-        status: "online",
+      const runtimeBot = {
+        ...bot,
         forkedRepoUrl: repoInfo.htmlUrl,
         renderDeployUrl: renderUrl,
-        lastActive: new Date(),
+      };
+
+      await db.update(bots).set({
+        status: "restarting",
+        forkedRepoUrl: repoInfo.htmlUrl,
+        renderDeployUrl: renderUrl,
       }).where(eq(bots.id, bot.id));
+
+      await startBot(runtimeBot, (level, message) => log(sessionId, deploy.id, level, message, 0));
 
       await db.update(deployments).set({
         status: "success",
@@ -128,7 +129,8 @@ router.post("/deploy/repo", async (req, res) => {
         completedAt: new Date(),
       }).where(eq(deployments.id, deploy.id));
 
-      emitBotStatus(sessionId, bot.id, "online");
+      await log(sessionId, deploy.id, "success", `[INFO] Real runner is online (process-backed).`);
+      await log(sessionId, deploy.id, "success", `Render → ${renderUrl}`);
       emitDeployLog(sessionId, deploy.id, "success", `__DEPLOY_URL__:${renderUrl}`);
 
     } catch (err: unknown) {
@@ -138,14 +140,18 @@ router.post("/deploy/repo", async (req, res) => {
       await db.update(bots).set({ status: "offline" }).where(eq(bots.id, bot.id));
       emitBotStatus(sessionId, bot.id, "offline");
       emitDeployLog(sessionId, deploy.id, "err", `[ERR] Deployment failed: ${message}`);
+      emitDeployLog(sessionId, deploy.id, "err", `__DEPLOY_FAILED__:${message}`);
     }
   })();
 });
 
 // ── POST /deploy/telegram — validate token and register Telegram bot
-router.post("/deploy/telegram", async (req, res) => {
+router.post("/deploy/telegram", async (req, res): Promise<void> => {
   const sessionId = req.headers["x-session-id"] as string;
-  if (!sessionId) return res.status(400).json({ error: "Session ID required" });
+  if (!sessionId) {
+    res.status(400).json({ error: "Session ID required" });
+    return;
+  }
 
   const schema = z.object({
     botName: z.string().min(1),
@@ -153,7 +159,10 @@ router.post("/deploy/telegram", async (req, res) => {
   });
 
   const parsed = schema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: "Invalid data" });
+   if (!parsed.success) {
+     res.status(400).json({ error: "Invalid data" });
+     return;
+   }
 
   const [bot] = await db.insert(bots).values({
     sessionId,
@@ -187,21 +196,17 @@ router.post("/deploy/telegram", async (req, res) => {
       if (!tgData.ok) throw new Error("Invalid Telegram bot token");
 
       await log(sessionId, deploy.id, "msg", `[BUILD] ✔ Bot verified: @${tgData.result?.username} (${tgData.result?.first_name})`);
-      await log(sessionId, deploy.id, "msg", `[RUN] Auto-reconnect: ENABLED`);
-      await log(sessionId, deploy.id, "success", `════════════════════════════════════`);
-      await log(sessionId, deploy.id, "success", `🟢 TELEGRAM BOT IS LIVE`);
-      await log(sessionId, deploy.id, "success", `Bot: @${tgData.result?.username}`);
-      await log(sessionId, deploy.id, "success", `════════════════════════════════════`);
-
-      await db.update(bots).set({ status: "online", lastActive: new Date() }).where(eq(bots.id, bot.id));
+      await startBot(bot, (level, message) => log(sessionId, deploy.id, level, message, 0));
       await db.update(deployments).set({ status: "success", completedAt: new Date() }).where(eq(deployments.id, deploy.id));
-      emitBotStatus(sessionId, bot.id, "online");
+      await log(sessionId, deploy.id, "success", `[INFO] Telegram polling process is online.`);
+      emitDeployLog(sessionId, deploy.id, "success", "__DEPLOY_DONE__");
 
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       emitDeployLog(sessionId, deploy.id, "err", `[ERR] ${message}`);
       await db.update(deployments).set({ status: "failed", completedAt: new Date() }).where(eq(deployments.id, deploy.id));
       await db.update(bots).set({ status: "offline" }).where(eq(bots.id, bot.id));
+      emitDeployLog(sessionId, deploy.id, "err", `__DEPLOY_FAILED__:${message}`);
     }
   })();
 });

@@ -1,8 +1,0 @@
-uploads = []
-generated = []
-
-[[outputs]]
-id = "EtctMumVr7vZvjseSiJ-X"
-uri = "file://README.md"
-type = "text"
-title = "Shakil-Bot-V3 README (Full Documentation)"

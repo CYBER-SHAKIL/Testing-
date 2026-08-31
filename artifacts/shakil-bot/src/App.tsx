@@ -308,31 +308,48 @@ function DashboardPanel({ showToast, socket }: { showToast: (msg: string, type?:
 }
 
 // ── Logs Panel ────────────────────────────────────────────────────────────────
-function LogsPanel() {
-  const [logs, setLogs] = useState<LogEntry[]>([
-    { id: 1, level: "info", text: "[INFO] SHAKIL BOT system initialized." },
-    { id: 2, level: "msg", text: "[MSG] Connected to bot network." },
-    { id: 3, level: "info", text: "[INFO] Checking active sessions..." },
-    { id: 4, level: "msg", text: "[MSG] 3 bots currently running." },
-    { id: 5, level: "warn", text: "[WARN] Bot-002 memory usage high: 87%" },
-  ]);
-  useEffect(() => {
-    const samples: LogEntry[] = [
-      { id: 0, level: "info", text: "[INFO] Scheduler tick." },
-      { id: 0, level: "msg", text: "[MSG] SHAKIL-BOT-001 message count: 1,482" },
-      { id: 0, level: "msg", text: "[MSG] SHAKIL-BOT-003 command executed: !help" },
-      { id: 0, level: "warn", text: "[WARN] Rate limit approaching for Bot-002." },
-      { id: 0, level: "info", text: "[INFO] Session snapshot written." },
-      { id: 0, level: "err", text: "[ERR] Bot-002 response timeout (retrying...)" },
-      { id: 0, level: "msg", text: "[MSG] Reconnect successful for Bot-002." },
-    ];
-    let i = 0;
-    const iv = setInterval(() => {
-      setLogs((p) => [...p.slice(-100), { ...samples[i++ % samples.length], id: ++logId }]);
-    }, 2800);
-    return () => clearInterval(iv);
+function LogsPanel({ socket }: { socket: Socket | null }) {
+  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  const loadLogs = useCallback(async () => {
+    try {
+      const result = await apiFetch("/bots/logs") as Array<{ id: number; level: string; text: string }>;
+      setLogs(result.map((item) => ({
+        id: item.id,
+        level: (["info", "msg", "warn", "err", "success"].includes(item.level) ? item.level : "info") as LogLevel,
+        text: item.text,
+      })));
+    } catch {
+      // Keep the last known logs while the API is unavailable.
+    } finally {
+      setLoading(false);
+    }
   }, []);
-  return <Console logs={logs} onClear={() => setLogs([{ id: ++logId, level: "info", text: "[INFO] Logs cleared. System restarted." }])} tall title="Full Log Console" />;
+
+  useEffect(() => {
+    void loadLogs();
+    const poll = setInterval(() => void loadLogs(), 5000);
+    const handler = (data: { botId: number; level: LogLevel; text: string }) => {
+      setLogs((previous) => [...previous.slice(-199), { id: ++logId, level: data.level, text: data.text }]);
+    };
+    socket?.on("bot:log", handler);
+    return () => {
+      clearInterval(poll);
+      socket?.off("bot:log", handler);
+    };
+  }, [loadLogs, socket]);
+
+  return (
+    <>
+      {loading && logs.length === 0 && (
+        <div className="inner-box" style={{ marginBottom: 14, color: "var(--text-light)", fontSize: 13 }}>
+          <i className="fas fa-spinner fa-spin" style={{ marginRight: 6 }} />Loading real runner logs...
+        </div>
+      )}
+      <Console logs={logs} onClear={() => setLogs([])} tall title="Full Log Console" />
+    </>
+  );
 }
 
 // ── Profile Panel ─────────────────────────────────────────────────────────────
@@ -410,6 +427,14 @@ function DeployPanel({ showToast, socket }: { showToast: (msg: string, type?: st
         setDeployState("done");
         return;
       }
+      if (data.message === "__DEPLOY_DONE__") {
+        setDeployState("done");
+        return;
+      }
+      if (data.message.startsWith("__DEPLOY_FAILED__:")) {
+        setDeployState("error");
+        return;
+      }
       setDeployLogs((p) => [...p, data]);
     };
     socket.on("deploy:log", handler);
@@ -449,7 +474,6 @@ function DeployPanel({ showToast, socket }: { showToast: (msg: string, type?: st
         body: JSON.stringify({ repoUrl, botName, prefix, ownerName, adminUid, appstate }),
       });
       setCurrentDeployId(result.deploymentId);
-      setTimeout(() => setDeployState((s) => s === "deploying" ? "done" : s), 90000);
     } catch (e: unknown) {
       showToast((e as Error).message, "error");
       setDeployState("error");
@@ -467,7 +491,6 @@ function DeployPanel({ showToast, socket }: { showToast: (msg: string, type?: st
         body: JSON.stringify({ botName: tgBotName, telegramToken: tgToken }),
       });
       setCurrentDeployId(result.deploymentId);
-      setTimeout(() => setDeployState((s) => s === "deploying" ? "done" : s), 30000);
     } catch (e: unknown) {
       showToast((e as Error).message, "error");
       setDeployState("error");
@@ -1170,7 +1193,7 @@ export default function App() {
 
         <div className="panel-wrapper" key={activeTab}>
           {activeTab === "dashboard" && <DashboardPanel showToast={showToast} socket={socket} />}
-          {activeTab === "logs" && <LogsPanel />}
+          {activeTab === "logs" && <LogsPanel socket={socket} />}
           {activeTab === "profile" && <ProfilePanel />}
           {activeTab === "deploy" && <DeployPanel showToast={showToast} socket={socket} />}
           {activeTab === "mybots" && <MyBotsPanel showToast={showToast} socket={socket} />}

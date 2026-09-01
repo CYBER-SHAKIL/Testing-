@@ -14,9 +14,9 @@ export async function ensurePromoCodes() {
   const existing = await db.select({ id: promoCodes.id }).from(promoCodes).limit(1);
   if (existing.length) return;
   await db.insert(promoCodes).values([
-    { code: "SHAKIL2026", maxUses: 100, maxUsesPerUser: 1 },
-    { code: "BOTVIP", maxUses: 50, maxUsesPerUser: 1 },
-    { code: "WELCOME", maxUses: 25, maxUsesPerUser: 1 },
+    { code: "SHAKIL2026", maxUses: 100, maxUsesPerUser: 100 },
+    { code: "BOTVIP", maxUses: 50, maxUsesPerUser: 50 },
+    { code: "WELCOME", maxUses: 25, maxUsesPerUser: 25 },
   ]).onConflictDoNothing({ target: promoCodes.code });
 }
 

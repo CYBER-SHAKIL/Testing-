@@ -1,214 +1,165 @@
 import { Router } from "express";
+import axios from "axios";
 import { db } from "@workspace/db";
 import { bots, deployments, deploymentLogs } from "@workspace/db/schema";
 import { eq } from "drizzle-orm";
-import {
-  validateRepoUrl,
-  generateRenderDeployUrl,
-} from "../lib/github.js";
-import { emitDeployLog, emitBotStatus } from "../lib/socket.js";
-import { startBot } from "../lib/runner.js";
+import { validateRepoUrl } from "../lib/github.js";
+import { emitBotStatus, emitDeployLog } from "../lib/socket.js";
+import { createRailwayBot } from "../lib/railway.js";
+import { getDefaultRepo } from "../lib/settings.js";
+import { consumePromo } from "./promos.js";
 import { z } from "zod";
 
 const router = Router();
 
-async function log(
-  sessionId: string,
-  deployId: number,
-  level: "info" | "msg" | "warn" | "err" | "success",
-  message: string,
-  delay = 220
-) {
+type LogLevel = "info" | "msg" | "warn" | "err" | "success";
+
+async function log(sessionId: string, deployId: number, level: LogLevel, message: string) {
   await db.insert(deploymentLogs).values({ deploymentId: deployId, level, message });
   emitDeployLog(sessionId, deployId, level, message);
-  await new Promise((r) => setTimeout(r, delay + Math.random() * 100));
 }
 
-// ── POST /deploy/repo — deploy from a GitHub repo URL (no auth needed for public repos)
+function sessionFrom(req: { headers: Record<string, string | string[] | undefined> }) {
+  const value = req.headers["x-session-id"];
+  return typeof value === "string" ? value.trim() : "";
+}
+
+async function createDeployment(input: {
+  sessionId: string;
+  botType: "facebook" | "telegram";
+  botName: string;
+  prefix?: string;
+  ownerName?: string;
+  adminUid?: string;
+  cookie?: string;
+  telegramToken?: string;
+  language?: string;
+  promoCode: string;
+}) {
+  const { sessionId, promoCode, ...config } = input;
+  await consumePromo(promoCode, sessionId);
+  const repoUrl = await getDefaultRepo();
+  const [bot] = await db.insert(bots).values({
+    sessionId,
+    botType: config.botType,
+    botName: config.botName,
+    prefix: config.prefix || "!",
+    ownerName: config.ownerName || "Admin",
+    adminUid: config.adminUid || null,
+    appstate: null,
+    telegramToken: null,
+    language: config.language || "en",
+    status: "deploying",
+    forkedRepoUrl: repoUrl,
+  }).returning();
+  const [deployment] = await db.insert(deployments).values({
+    botId: bot.id,
+    sessionId,
+    platform: "railway",
+    status: "running",
+  }).returning();
+  return { bot, deployment, repoUrl, config };
+}
+
+async function runRailwayDeployment(input: Awaited<ReturnType<typeof createDeployment>>) {
+  const { bot, deployment, repoUrl, config } = input;
+  const sessionId = bot.sessionId;
+  try {
+    await log(sessionId, deployment.id, "info", `[INFO] Creating an isolated Railway service for "${bot.botName}"...`);
+    const repoInfo = await validateRepoUrl(repoUrl);
+    await log(sessionId, deployment.id, "msg", `[BUILD] ✔ Default template: ${repoInfo.fullName}`);
+    await log(sessionId, deployment.id, "msg", `[BUILD] ✔ Bot configuration prepared securely.`);
+    await createRailwayBot({
+      bot,
+      deploymentId: deployment.id,
+      repoUrl,
+      prefix: config.prefix || "!",
+      ownerName: config.ownerName || "Admin",
+      adminUid: config.adminUid || "",
+      cookie: config.cookie || "",
+      telegramToken: config.telegramToken,
+    });
+    await log(sessionId, deployment.id, "success", "[RAILWAY] Deployment request accepted. Waiting for live Railway status...");
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : String(error);
+    await db.update(deployments).set({ status: "failed", completedAt: new Date() }).where(eq(deployments.id, deployment.id));
+    await db.update(bots).set({ status: "offline" }).where(eq(bots.id, bot.id));
+    emitBotStatus(sessionId, bot.id, "offline");
+    await log(sessionId, deployment.id, "err", `[ERR] Deployment failed: ${message}`);
+    emitDeployLog(sessionId, deployment.id, "err", `__DEPLOY_FAILED__:${message}`);
+  }
+}
+
 router.post("/deploy/repo", async (req, res): Promise<void> => {
-  const sessionId = req.headers["x-session-id"] as string;
+  const sessionId = sessionFrom(req);
   if (!sessionId) {
     res.status(400).json({ error: "Session ID required" });
     return;
   }
-
   const schema = z.object({
-    repoUrl: z.string().min(5, "Repo URL required"),
-    botName: z.string().min(1, "Bot name required"),
-    prefix: z.string().default("!"),
-    ownerName: z.string().optional().default("Admin"),
-    adminUid: z.string().optional().default(""),
-    appstate: z.string().optional().default(""),
-    language: z.string().optional().default("en"),
-  });
-
+    botName: z.string().trim().min(1, "Bot name required").max(80),
+    prefix: z.string().max(12).default("!"),
+    ownerName: z.string().max(80).optional().default("Admin"),
+    adminUid: z.string().trim().min(1, "Admin UID required").max(120),
+    appstate: z.string().trim().optional(),
+    cookie: z.string().trim().optional(),
+    promoCode: z.string().trim().min(1, "Promo code required"),
+    language: z.string().max(16).optional().default("en"),
+  }).refine((data) => Boolean(data.appstate || data.cookie), { message: "Cookie/appstate required" });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
-    const msg = parsed.error.issues[0]?.message ?? "Invalid data";
-    res.status(400).json({ error: msg });
+    res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid data" });
     return;
   }
-
-  const { repoUrl, botName, prefix, ownerName, adminUid, appstate, language } = parsed.data;
-
-  // Create bot record immediately
-  const [bot] = await db.insert(bots).values({
-    sessionId,
-    botType: "facebook",
-    botName,
-    prefix,
-    ownerName,
-    adminUid,
-    appstate,
-    language,
-    status: "deploying",
-  }).returning();
-
-  const [deploy] = await db.insert(deployments).values({
-    botId: bot.id,
-    sessionId,
-    platform: "render",
-    status: "running",
-  }).returning();
-
-  // Respond immediately; pipeline runs async
-  res.json({ deploymentId: deploy.id, botId: bot.id });
-
-  (async () => {
-    try {
-      await log(sessionId, deploy.id, "info", `[INFO] Starting deployment for "${botName}"...`);
-      await log(sessionId, deploy.id, "info", `[INFO] Validating GitHub repository URL...`);
-
-      // Validate repo URL via public GitHub API (no auth needed for public repos)
-      let repoInfo;
-      try {
-        repoInfo = await validateRepoUrl(repoUrl);
-      } catch (e: unknown) {
-        const msg = e instanceof Error ? e.message : String(e);
-        await log(sessionId, deploy.id, "err", `[ERR] ${msg}`);
-        await log(sessionId, deploy.id, "err", `[ERR] Make sure the repo is public and the URL is correct.`);
-        throw new Error(msg);
-      }
-
-      await log(sessionId, deploy.id, "msg", `[BUILD] ✔ Repo found: ${repoInfo.fullName}`);
-      if (repoInfo.description) {
-        await log(sessionId, deploy.id, "msg", `[BUILD]   Description: ${repoInfo.description}`);
-      }
-      await log(sessionId, deploy.id, "msg", `[BUILD]   Branch: ${repoInfo.defaultBranch}  ·  Stars: ⭐${repoInfo.stars}`);
-
-      await log(sessionId, deploy.id, "info", `[INFO] Generating bot configuration...`);
-      await log(sessionId, deploy.id, "msg", `[BUILD] ✔ BOT_NAME  = "${botName}"`);
-      await log(sessionId, deploy.id, "msg", `[BUILD] ✔ PREFIX    = "${prefix}"`);
-      if (adminUid) await log(sessionId, deploy.id, "msg", `[BUILD] ✔ ADMIN_UID = "${adminUid}"`);
-      if (ownerName) await log(sessionId, deploy.id, "msg", `[BUILD] ✔ OWNER     = "${ownerName}"`);
-
-      await log(sessionId, deploy.id, "info", `[DEPLOY] Creating bot instance and starting the real runner...`);
-      if (appstate?.trim()) {
-        await log(sessionId, deploy.id, "msg", `[BUILD] ✔ Appstate detected — auto-login enabled`);
-        await log(sessionId, deploy.id, "msg", `[BUILD]   Set APPSTATE env var in Render dashboard with this value.`);
-      }
-
-      const renderUrl = generateRenderDeployUrl(repoInfo.htmlUrl);
-      const runtimeBot = {
-        ...bot,
-        forkedRepoUrl: repoInfo.htmlUrl,
-        renderDeployUrl: renderUrl,
-      };
-
-      await db.update(bots).set({
-        status: "restarting",
-        forkedRepoUrl: repoInfo.htmlUrl,
-        renderDeployUrl: renderUrl,
-      }).where(eq(bots.id, bot.id));
-
-      await startBot(runtimeBot, (level, message) => log(sessionId, deploy.id, level, message, 0));
-
-      await db.update(deployments).set({
-        status: "success",
-        renderDeployUrl: renderUrl,
-        completedAt: new Date(),
-      }).where(eq(deployments.id, deploy.id));
-
-      await log(sessionId, deploy.id, "success", `[INFO] Real runner is online (process-backed).`);
-      await log(sessionId, deploy.id, "success", `Render → ${renderUrl}`);
-      emitDeployLog(sessionId, deploy.id, "success", `__DEPLOY_URL__:${renderUrl}`);
-
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      await db.update(deployments).set({ status: "failed", completedAt: new Date() })
-        .where(eq(deployments.id, deploy.id));
-      await db.update(bots).set({ status: "offline" }).where(eq(bots.id, bot.id));
-      emitBotStatus(sessionId, bot.id, "offline");
-      emitDeployLog(sessionId, deploy.id, "err", `[ERR] Deployment failed: ${message}`);
-      emitDeployLog(sessionId, deploy.id, "err", `__DEPLOY_FAILED__:${message}`);
-    }
-  })();
+  try {
+    const created = await createDeployment({
+      sessionId,
+      botType: "facebook",
+      botName: parsed.data.botName,
+      prefix: parsed.data.prefix,
+      ownerName: parsed.data.ownerName,
+      adminUid: parsed.data.adminUid,
+      cookie: parsed.data.cookie || parsed.data.appstate || "",
+      language: parsed.data.language,
+      promoCode: parsed.data.promoCode,
+    });
+    res.json({ deploymentId: created.deployment.id, botId: created.bot.id, repoUrl: created.repoUrl });
+    void runRailwayDeployment(created);
+  } catch (error: unknown) {
+    res.status(400).json({ error: error instanceof Error ? error.message : "Deployment could not be created." });
+  }
 });
 
-// ── POST /deploy/telegram — validate token and register Telegram bot
 router.post("/deploy/telegram", async (req, res): Promise<void> => {
-  const sessionId = req.headers["x-session-id"] as string;
+  const sessionId = sessionFrom(req);
   if (!sessionId) {
     res.status(400).json({ error: "Session ID required" });
     return;
   }
-
-  const schema = z.object({
-    botName: z.string().min(1),
-    telegramToken: z.string().min(10),
-  });
-
-  const parsed = schema.safeParse(req.body);
-   if (!parsed.success) {
-     res.status(400).json({ error: "Invalid data" });
-     return;
-   }
-
-  const [bot] = await db.insert(bots).values({
-    sessionId,
-    botType: "telegram",
-    botName: parsed.data.botName,
-    telegramToken: parsed.data.telegramToken,
-    status: "offline",
-  }).returning();
-
-  const [deploy] = await db.insert(deployments).values({
-    botId: bot.id,
-    sessionId,
-    platform: "telegram",
-    status: "running",
-  }).returning();
-
-  res.json({ deploymentId: deploy.id, botId: bot.id });
-
-  (async () => {
-    try {
-      await log(sessionId, deploy.id, "info", `[INFO] Setting up Telegram bot: ${parsed.data.botName}`);
-      await log(sessionId, deploy.id, "msg", `[BUILD] Validating token with Telegram API...`);
-
-      const { default: axios } = await import("axios");
-      const tgRes = await axios.get(
-        `https://api.telegram.org/bot${parsed.data.telegramToken}/getMe`,
-        { timeout: 8000 }
-      );
-      const tgData = tgRes.data as { ok: boolean; result?: { username: string; first_name: string } };
-
-      if (!tgData.ok) throw new Error("Invalid Telegram bot token");
-
-      await log(sessionId, deploy.id, "msg", `[BUILD] ✔ Bot verified: @${tgData.result?.username} (${tgData.result?.first_name})`);
-      await startBot(bot, (level, message) => log(sessionId, deploy.id, level, message, 0));
-      await db.update(deployments).set({ status: "success", completedAt: new Date() }).where(eq(deployments.id, deploy.id));
-      await log(sessionId, deploy.id, "success", `[INFO] Telegram polling process is online.`);
-      emitDeployLog(sessionId, deploy.id, "success", "__DEPLOY_DONE__");
-
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      emitDeployLog(sessionId, deploy.id, "err", `[ERR] ${message}`);
-      await db.update(deployments).set({ status: "failed", completedAt: new Date() }).where(eq(deployments.id, deploy.id));
-      await db.update(bots).set({ status: "offline" }).where(eq(bots.id, bot.id));
-      emitDeployLog(sessionId, deploy.id, "err", `__DEPLOY_FAILED__:${message}`);
-    }
-  })();
+  const parsed = z.object({
+    botName: z.string().trim().min(1).max(80),
+    telegramToken: z.string().trim().min(10),
+    promoCode: z.string().trim().min(1, "Promo code required"),
+  }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid data" });
+    return;
+  }
+  try {
+    const telegram = await axios.get(`https://api.telegram.org/bot${parsed.data.telegramToken}/getMe`, { timeout: 8000 });
+    if (!(telegram.data as { ok?: boolean }).ok) throw new Error("Invalid Telegram bot token.");
+    const created = await createDeployment({
+      sessionId,
+      botType: "telegram",
+      botName: parsed.data.botName,
+      telegramToken: parsed.data.telegramToken,
+      promoCode: parsed.data.promoCode,
+    });
+    res.json({ deploymentId: created.deployment.id, botId: created.bot.id, repoUrl: created.repoUrl });
+    void runRailwayDeployment(created);
+  } catch (error: unknown) {
+    res.status(400).json({ error: error instanceof Error ? error.message : "Deployment could not be created." });
+  }
 });
 
 export default router;

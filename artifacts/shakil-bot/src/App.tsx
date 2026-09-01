@@ -40,8 +40,9 @@ type BotStatus = "online" | "offline" | "restarting" | "deploying";
 
 interface LogEntry { id: number; level: LogLevel; text: string; }
 interface Message { id: number; type: "received" | "sent"; text: string; time: string; }
-interface BotItem { id: number; botName: string; prefix: string | null; status: string; botType: string; forkedRepoUrl?: string | null; renderDeployUrl?: string | null; ownerName?: string | null; }
+interface BotItem { id: number; botName: string; prefix: string | null; status: string; botType: string; forkedRepoUrl?: string | null; railwayUrl?: string | null; ownerName?: string | null; }
 interface DeployLog { deploymentId: number; level: LogLevel; message: string; ts: string; }
+interface PromoItem { id: number; code: string; maxUses: number; maxUsesPerUser: number; usedCount: number; disabled: boolean; }
 
 const now = () => new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
@@ -159,11 +160,9 @@ function DashboardPanel({ showToast, socket }: { showToast: (msg: string, type?:
   const [adminUid, setAdminUid] = useState("");
   const [appstate, setAppstate] = useState("");
   const [submitState, setSubmitState] = useState<"idle" | "loading" | "success">("idle");
-  const [liveLog, setLiveLog] = useState<LogEntry[]>([
-    { id: 1, level: "info", text: "[INFO] SHAKIL BOT system initialized." },
-    { id: 2, level: "msg", text: "[MSG] Connected to bot network." },
-    { id: 3, level: "msg", text: "[MSG] WebSocket connected — real-time logs active." },
-  ]);
+  const [promoVerified, setPromoVerified] = useState(false);
+  const [currentDeployId, setCurrentDeployId] = useState<number | null>(null);
+  const [liveLog, setLiveLog] = useState<LogEntry[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [msgInput, setMsgInput] = useState("");
   const [typing, setTyping] = useState(false);
@@ -175,40 +174,72 @@ function DashboardPanel({ showToast, socket }: { showToast: (msg: string, type?:
   }, [messages, typing]);
 
   useEffect(() => {
-    const samples: LogEntry[] = [
-      { id: 0, level: "msg", text: "[MSG] Ping from SHAKIL-BOT-001: 38ms" },
-      { id: 0, level: "info", text: "[INFO] Auto-save triggered." },
-      { id: 0, level: "warn", text: "[WARN] Slow response detected on Bot-002." },
-      { id: 0, level: "msg", text: "[MSG] SHAKIL-BOT-003 completed task queue." },
-      { id: 0, level: "msg", text: "[MSG] Heartbeat OK — all systems nominal." },
-    ];
-    let i = 0;
-    const iv = setInterval(() => {
-      setLiveLog((p) => [...p.slice(-50), { ...samples[i++ % samples.length], id: ++logId }]);
-    }, 3500);
-    return () => clearInterval(iv);
-  }, []);
+    void apiFetch("/bots/logs").then((result: Array<{ id: number; level: string; text: string }>) => {
+      setLiveLog(result.map((item) => ({
+        id: item.id,
+        level: (["info", "msg", "warn", "err", "success"].includes(item.level) ? item.level : "info") as LogLevel,
+        text: item.text,
+      })));
+    }).catch(() => undefined);
+    if (!socket) return;
+    const botLogHandler = (data: { botId: number; level: LogLevel; text: string }) => {
+      setLiveLog((previous) => [...previous.slice(-99), { id: ++logId, level: data.level, text: data.text }]);
+    };
+    const deployLogHandler = (data: DeployLog) => {
+      if (currentDeployId !== null && data.deploymentId !== currentDeployId) return;
+      if (data.message === "__DEPLOY_DONE__") {
+        setSubmitState("success");
+        showToast("✅ Railway deployment is live!", "success");
+      } else if (data.message.startsWith("__DEPLOY_FAILED__:")) {
+        setSubmitState("idle");
+        showToast(`❌ ${data.message.replace("__DEPLOY_FAILED__:", "")}`, "error");
+      } else {
+        setLiveLog((previous) => [...previous.slice(-99), { id: ++logId, level: data.level, text: data.message }]);
+      }
+    };
+    socket.on("bot:log", botLogHandler);
+    socket.on("deploy:log", deployLogHandler);
+    return () => {
+      socket.off("bot:log", botLogHandler);
+      socket.off("deploy:log", deployLogHandler);
+    };
+  }, [socket, currentDeployId, showToast]);
 
-  const verifyPromo = () => {
+  const verifyPromo = async () => {
     if (!promoCode.trim()) { setPromoStatus("⚠️ Please enter a promo code."); return; }
-    if (["shakil", "free", "rahat", "shakil123"].includes(promoCode.toLowerCase())) {
-      setPromoStatus("✅ Promo code valid! Hosting unlocked.");
-    } else {
-      setPromoStatus("❌ Invalid promo code. Contact admin via Messenger.");
+    try {
+      const result = await apiFetch("/promos/verify", { method: "POST", body: JSON.stringify({ code: promoCode }) });
+      setPromoVerified(Boolean(result.valid));
+      setPromoStatus(result.valid ? `✅ Promo code valid! ${result.remaining} uses remaining.` : `❌ ${result.error || "Invalid promo code."}`);
+    } catch (error: unknown) {
+      setPromoVerified(false);
+      setPromoStatus(`❌ ${(error as Error).message}`);
     }
   };
 
   const handleSubmit = async () => {
+    if (!promoCode.trim()) { showToast("❌ আগে promo code verify করতে হবে।", "error"); return; }
+    if (!promoVerified) { showToast("❌ Valid promo code verify করো।", "error"); return; }
     if (!appstate.trim()) { showToast("❌ Appstate অবশ্যই দিতে হবে।", "error"); return; }
     setSubmitState("loading");
-    await new Promise((r) => setTimeout(r, 2500));
-    setSubmitState("success");
-    showToast("✅ Bot deployed successfully!", "success");
-    setLiveLog((p) => [...p,
-      { id: ++logId, level: "msg", text: `[MSG] New bot deployed: ${botName || BOT_DISPLAY}` },
-      { id: ++logId, level: "info", text: "[INFO] Bot is now online and running." },
-    ]);
-    setTimeout(() => setSubmitState("idle"), 3000);
+    try {
+      const result = await apiFetch("/deploy/repo", {
+        method: "POST",
+        body: JSON.stringify({
+          botName: botName || BOT_DISPLAY,
+          prefix: prefix || "!",
+          adminUid,
+          appstate,
+          promoCode,
+        }),
+      });
+      setCurrentDeployId(result.deploymentId);
+      setPromoVerified(false);
+      setPromoStatus("⏳ Promo reserved for this deployment.");
+    } catch (error: unknown) {
+      setSubmitState("idle");
+      showToast(`❌ ${(error as Error).message}`, "error");
+    }
   };
 
   const sendMessage = useCallback(async () => {
@@ -314,7 +345,10 @@ function LogsPanel({ socket }: { socket: Socket | null }) {
 
   const loadLogs = useCallback(async () => {
     try {
-      const result = await apiFetch("/bots/logs") as Array<{ id: number; level: string; text: string }>;
+      const adminMode = Boolean(localStorage.getItem("shakil_admin_token"));
+      const result = adminMode
+        ? await adminFetch("/admin/logs") as Array<{ id: number; level: string; text: string }>
+        : await apiFetch("/bots/logs") as Array<{ id: number; level: string; text: string }>;
       setLogs(result.map((item) => ({
         id: item.id,
         level: (["info", "msg", "warn", "err", "success"].includes(item.level) ? item.level : "info") as LogLevel,
@@ -392,8 +426,8 @@ interface RepoInfo { fullName: string; htmlUrl: string; description: string | nu
 function DeployPanel({ showToast, socket }: { showToast: (msg: string, type?: string) => void; socket: Socket | null; }) {
   const [category, setCategory] = useState<"select" | "github" | "telegram">("select");
 
-  // GitHub form
-  const DEFAULT_REPO = "";
+  // Railway template flow (the backend is authoritative for the active repo)
+  const DEFAULT_REPO = "https://github.com/CYBER-SHAKIL/Latest_update_V3_model.git";
   const [repoUrl, setRepoUrl] = useState(DEFAULT_REPO);
   const [repoInfo, setRepoInfo] = useState<RepoInfo | null>(null);
   const [validating, setValidating] = useState(false);
@@ -402,6 +436,8 @@ function DeployPanel({ showToast, socket }: { showToast: (msg: string, type?: st
   const [ownerName, setOwnerName] = useState("");
   const [adminUid, setAdminUid] = useState("");
   const [appstate, setAppstate] = useState("");
+  const [promoCode, setPromoCode] = useState("");
+  const [promoVerified, setPromoVerified] = useState(false);
 
   // Telegram form
   const [tgBotName, setTgBotName] = useState("");
@@ -410,7 +446,7 @@ function DeployPanel({ showToast, socket }: { showToast: (msg: string, type?: st
   // Deploy state (shared)
   const [deployState, setDeployState] = useState<"idle" | "deploying" | "done" | "error">("idle");
   const [deployLogs, setDeployLogs] = useState<DeployLog[]>([]);
-  const [renderUrl, setRenderUrl] = useState("");
+  const [railwayUrl, setRailwayUrl] = useState("");
   const [currentDeployId, setCurrentDeployId] = useState<number | null>(null);
   const logRef = useRef<HTMLDivElement>(null);
 
@@ -423,7 +459,7 @@ function DeployPanel({ showToast, socket }: { showToast: (msg: string, type?: st
     const handler = (data: DeployLog) => {
       if (currentDeployId !== null && data.deploymentId !== currentDeployId) return;
       if (data.message.startsWith("__DEPLOY_URL__:")) {
-        setRenderUrl(data.message.replace("__DEPLOY_URL__:", ""));
+        setRailwayUrl(data.message.replace("__DEPLOY_URL__:", ""));
         setDeployState("done");
         return;
       }
@@ -440,6 +476,12 @@ function DeployPanel({ showToast, socket }: { showToast: (msg: string, type?: st
     socket.on("deploy:log", handler);
     return () => { socket.off("deploy:log", handler); };
   }, [socket, currentDeployId]);
+
+  useEffect(() => {
+    void apiFetch("/settings").then((result: { defaultRepoUrl?: string }) => {
+      if (result.defaultRepoUrl) setRepoUrl(result.defaultRepoUrl);
+    }).catch(() => undefined);
+  }, []);
 
   const validateRepo = async () => {
     if (!repoUrl.trim()) return;
@@ -461,34 +503,47 @@ function DeployPanel({ showToast, socket }: { showToast: (msg: string, type?: st
   };
 
   const deployGithub = async () => {
-    if (!repoUrl.trim()) { showToast("❌ Repo URL দিতে হবে।", "error"); return; }
     if (!botName.trim()) { showToast("❌ Bot name দিতে হবে।", "error"); return; }
     if (!adminUid.trim()) { showToast("❌ Admin UID দিতে হবে।", "error"); return; }
     if (!appstate.trim()) { showToast("❌ Appstate দিতে হবে।", "error"); return; }
+    if (!promoCode.trim() || !promoVerified) { showToast("❌ Valid promo code verify করতে হবে।", "error"); return; }
     setDeployState("deploying");
     setDeployLogs([]);
-    setRenderUrl("");
+    setRailwayUrl("");
     try {
       const result = await apiFetch("/deploy/repo", {
         method: "POST",
-        body: JSON.stringify({ repoUrl, botName, prefix, ownerName, adminUid, appstate }),
+        body: JSON.stringify({ botName, prefix, ownerName, adminUid, appstate, promoCode }),
       });
       setCurrentDeployId(result.deploymentId);
     } catch (e: unknown) {
       showToast((e as Error).message, "error");
       setDeployState("error");
+    }
+  };
+
+  const verifyDeployPromo = async () => {
+    if (!promoCode.trim()) { showToast("❌ Promo code দিতে হবে।", "error"); return; }
+    try {
+      const result = await apiFetch("/promos/verify", { method: "POST", body: JSON.stringify({ code: promoCode }) });
+      setPromoVerified(Boolean(result.valid));
+      showToast(result.valid ? "✅ Promo code verified." : `❌ ${result.error || "Invalid promo code."}`, result.valid ? "success" : "error");
+    } catch (error: unknown) {
+      setPromoVerified(false);
+      showToast(`❌ ${(error as Error).message}`, "error");
     }
   };
 
   const deployTelegram = async () => {
     if (!tgBotName.trim()) { showToast("❌ Bot name দিতে হবে।", "error"); return; }
     if (!tgToken.trim()) { showToast("❌ Telegram token দিতে হবে।", "error"); return; }
+    if (!promoCode.trim() || !promoVerified) { showToast("❌ Valid promo code verify করতে হবে।", "error"); return; }
     setDeployState("deploying");
     setDeployLogs([]);
     try {
       const result = await apiFetch("/deploy/telegram", {
         method: "POST",
-        body: JSON.stringify({ botName: tgBotName, telegramToken: tgToken }),
+        body: JSON.stringify({ botName: tgBotName, telegramToken: tgToken, promoCode }),
       });
       setCurrentDeployId(result.deploymentId);
     } catch (e: unknown) {
@@ -497,7 +552,7 @@ function DeployPanel({ showToast, socket }: { showToast: (msg: string, type?: st
     }
   };
 
-  const reset = () => { setDeployState("idle"); setDeployLogs([]); setRenderUrl(""); setCurrentDeployId(null); };
+  const reset = () => { setDeployState("idle"); setDeployLogs([]); setRailwayUrl(""); setCurrentDeployId(null); };
 
   if (category === "select") {
     return (
@@ -521,7 +576,7 @@ function DeployPanel({ showToast, socket }: { showToast: (msg: string, type?: st
                 <svg viewBox="0 0 24 24" fill="white" width="26" height="26"><path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0 0 24 12c0-6.63-5.37-12-12-12z" /></svg>
               </div>
               <div style={{ fontWeight: 700, fontSize: 14 }}>GitHub</div>
-              <div style={{ fontSize: 11, color: "var(--text-light)", textAlign: "center" }}>Connect GitHub → Deploy Messenger Bot to Render</div>
+               <div style={{ fontSize: 11, color: "var(--text-light)", textAlign: "center" }}>Connect GitHub → Deploy Messenger Bot to Railway</div>
               <span style={{ fontSize: 10, background: "rgba(91,127,255,0.15)", color: "var(--accent)", padding: "3px 10px", borderRadius: 20, fontWeight: 700 }}>MESSENGER BOT</span>
             </button>
             <button onClick={() => setCategory("telegram")} style={{
@@ -542,10 +597,10 @@ function DeployPanel({ showToast, socket }: { showToast: (msg: string, type?: st
         <div className="inner-box" style={{ marginBottom: 0 }}>
           <div style={{ fontSize: 12, color: "var(--text-light)", textAlign: "center", lineHeight: 1.8 }}>
             <div style={{ marginBottom: 8, fontWeight: 700, color: "var(--text)" }}>🔗 Source Repo</div>
-            <a href="https://github.com/CYBER-SHAKIL/Amar_Bot" target="_blank" rel="noreferrer" style={{ color: "var(--accent)", fontWeight: 700, textDecoration: "none", fontSize: 13 }}>
-              github.com/CYBER-SHAKIL/Amar_Bot
+             <a href={repoUrl || DEFAULT_REPO} target="_blank" rel="noreferrer" style={{ color: "var(--accent)", fontWeight: 700, textDecoration: "none", fontSize: 13 }}>
+               {repoUrl || DEFAULT_REPO}
             </a>
-            <div style={{ marginTop: 8 }}>GitHub repo URL দাও → bot config করো → Render-এ 1-click deploy করো</div>
+            <div style={{ marginTop: 8 }}>Default template → bot config করো → Railway-এ real deploy করো</div>
           </div>
         </div>
       </div>
@@ -576,6 +631,13 @@ function DeployPanel({ showToast, socket }: { showToast: (msg: string, type?: st
 
           <div className="input-group"><label>Bot Name</label><input type="text" placeholder="MyTelegramBot" value={tgBotName} onChange={(e) => setTgBotName(e.target.value)} disabled={deployState !== "idle"} /></div>
           <div className="input-group"><label>Telegram Bot Token</label><input type="text" placeholder="1234567890:ABCDefGhIJKlmNoPQRsTUVwxyZ" value={tgToken} onChange={(e) => setTgToken(e.target.value)} disabled={deployState !== "idle"} /></div>
+           <div className="input-group">
+             <label>Promo Code</label>
+             <div className="promo-row">
+               <input type="text" placeholder="Your code...." value={promoCode} onChange={(e) => { setPromoCode(e.target.value); setPromoVerified(false); }} disabled={deployState !== "idle"} />
+               <button className="verify-btn" onClick={verifyDeployPromo} disabled={deployState !== "idle"}>Verify</button>
+             </div>
+           </div>
 
           {deployState === "idle" && (
             <button className="btn-submit" onClick={deployTelegram}>
@@ -647,9 +709,10 @@ function DeployPanel({ showToast, socket }: { showToast: (msg: string, type?: st
               <div className="promo-row">
                 <input
                   type="text"
-                  placeholder="https://github.com/CYBER-SHAKIL/Amar_Bot"
+                   placeholder="https://github.com/CYBER-SHAKIL/Latest_update_V3_model.git"
                   value={repoUrl}
-                  onChange={(e) => { setRepoUrl(e.target.value); setRepoInfo(null); }}
+                   onChange={(e) => { setRepoUrl(e.target.value); setRepoInfo(null); }}
+                   readOnly
                   onKeyDown={(e) => e.key === "Enter" && validateRepo()}
                 />
                 <button className="verify-btn" onClick={validateRepo} disabled={validating || !repoUrl.trim()}>
@@ -693,6 +756,14 @@ function DeployPanel({ showToast, socket }: { showToast: (msg: string, type?: st
               <span className="chip">🔄 Auto-Reconnect</span>
               <span className="chip">🛡️ Session Guard</span>
               <span className="chip">⏰ 24/7 Active</span>
+            </div>
+
+            <div className="input-group">
+              <label>Promo Code</label>
+              <div className="promo-row">
+                <input type="text" placeholder="Your code...." value={promoCode} onChange={(e) => { setPromoCode(e.target.value); setPromoVerified(false); }} />
+                <button className="verify-btn" onClick={verifyDeployPromo}>Verify</button>
+              </div>
             </div>
 
             <button className="btn-submit" onClick={deployGithub}>
@@ -741,14 +812,14 @@ function DeployPanel({ showToast, socket }: { showToast: (msg: string, type?: st
               {deployState === "deploying" && <div className="railway-line"><span className="log-info log-cursor">█</span></div>}
             </div>
 
-            {deployState === "done" && renderUrl && (
+             {deployState === "done" && railwayUrl && (
               <div className="deploy-success-banner">
-                🟢 সব ready! নিচের button-এ click করে Render-এ deploy করো (1-click):
-                <a href={renderUrl} target="_blank" rel="noreferrer" style={{ display: "block", marginTop: 10, padding: "12px 16px", background: "rgba(39,174,96,0.2)", borderRadius: 10, color: "var(--success)", fontWeight: 700, textDecoration: "none", fontSize: 13, textAlign: "center", border: "1px solid rgba(39,174,96,0.3)" }}>
-                  🚀 Deploy to Render →
+                 🟢 Railway service live:
+                 <a href={railwayUrl} target="_blank" rel="noreferrer" style={{ display: "block", marginTop: 10, padding: "12px 16px", background: "rgba(39,174,96,0.2)", borderRadius: 10, color: "var(--success)", fontWeight: 700, textDecoration: "none", fontSize: 13, textAlign: "center", border: "1px solid rgba(39,174,96,0.3)" }}>
+                   🚀 Open Railway service →
                 </a>
                 <div style={{ marginTop: 10, padding: "10px 14px", background: "rgba(91,127,255,0.08)", borderRadius: 10, fontSize: 11, color: "var(--text-light)", lineHeight: 1.8 }}>
-                  <strong style={{ color: "var(--text)" }}>📋 Render-এ এই env vars set করো:</strong><br />
+                   <strong style={{ color: "var(--text)" }}>📋 Railway variables securely configured:</strong><br />
                   <code style={{ color: "var(--accent)" }}>APPSTATE</code> = তোমার appstate.json এর value<br />
                   <code style={{ color: "var(--accent)" }}>BOT_NAME</code> = {botName || "তোমার bot name"}<br />
                   <code style={{ color: "var(--accent)" }}>PREFIX</code> = {prefix}
@@ -757,7 +828,7 @@ function DeployPanel({ showToast, socket }: { showToast: (msg: string, type?: st
             )}
             {deployState === "error" && (
               <div style={{ padding: "10px 14px", background: "rgba(231,76,60,0.08)", borderRadius: 10, marginTop: 10, fontSize: 12, color: "var(--danger)" }}>
-                ❌ Deploy failed. Repo URL টা check করো — public repo হতে হবে।
+                 ❌ Railway deployment failed. Admin-এর configured public template বা credentials check করো।
               </div>
             )}
           </div>
@@ -813,9 +884,9 @@ function BotCard({
         </div>
       </div>
 
-      {bot.renderDeployUrl && (
+      {(bot.railwayUrl || bot.forkedRepoUrl) && (
         <div style={{ fontSize: 11, color: "var(--text-light)", display: "flex", gap: 10 }}>
-          <a href={bot.renderDeployUrl} target="_blank" rel="noreferrer" style={{ color: "var(--success)", fontWeight: 700, textDecoration: "none" }}>🚀 Render Deploy →</a>
+          {bot.railwayUrl && <a href={bot.railwayUrl} target="_blank" rel="noreferrer" style={{ color: "var(--success)", fontWeight: 700, textDecoration: "none" }}>🚀 Railway Service →</a>}
           {bot.forkedRepoUrl && <a href={bot.forkedRepoUrl} target="_blank" rel="noreferrer" style={{ color: "var(--accent)", textDecoration: "none" }}>📁 View Repo</a>}
         </div>
       )}
@@ -862,6 +933,14 @@ function MyBotsPanel({ showToast, socket }: { showToast: (msg: string, type?: st
   const [adminLogging, setAdminLogging] = useState(false);
   const [showAdminLogin, setShowAdminLogin] = useState(false);
   const [adminStats, setAdminStats] = useState<{ total: number; online: number; offline: number; uniqueUsers: number } | null>(null);
+  const [publicStats, setPublicStats] = useState<{ total: number; online: number; offline: number } | null>(null);
+  const [defaultRepo, setDefaultRepo] = useState("");
+  const [repoDraft, setRepoDraft] = useState("");
+  const [promos, setPromos] = useState<PromoItem[]>([]);
+  const [newPromoCode, setNewPromoCode] = useState("");
+  const [newPromoMaxUses, setNewPromoMaxUses] = useState("25");
+  const [newPromoPerUser, setNewPromoPerUser] = useState("1");
+  const [configSaving, setConfigSaving] = useState(false);
   const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
   const [bulkWorking, setBulkWorking] = useState(false);
 
@@ -876,8 +955,9 @@ function MyBotsPanel({ showToast, socket }: { showToast: (msg: string, type?: st
         setBots(data);
         setAdminStats(stats);
       } else {
-        const data = await apiFetch("/bots");
+        const [data, stats] = await Promise.all([apiFetch("/bots"), apiFetch("/bots/stats")]);
         setBots(data);
+        setPublicStats(stats);
       }
     } catch (e: unknown) {
       // If admin token is expired/invalid, fall back
@@ -892,6 +972,15 @@ function MyBotsPanel({ showToast, socket }: { showToast: (msg: string, type?: st
   }, [isAdmin, showToast]);
 
   useEffect(() => { loadBots(); }, [loadBots]);
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    void Promise.all([adminFetch("/admin/settings"), adminFetch("/admin/promos")]).then(([settings, promoList]) => {
+      setDefaultRepo(settings.defaultRepoUrl || "");
+      setRepoDraft(settings.defaultRepoUrl || "");
+      setPromos(promoList);
+    }).catch(() => undefined);
+  }, [isAdmin]);
 
   useEffect(() => {
     if (!socket) return;
@@ -933,7 +1022,55 @@ function MyBotsPanel({ showToast, socket }: { showToast: (msg: string, type?: st
     localStorage.removeItem("shakil_admin_token");
     setIsAdmin(false);
     setAdminStats(null);
+    setPublicStats(null);
+    setDefaultRepo("");
+    setRepoDraft("");
+    setPromos([]);
     showToast("Owner mode deactivated.", "warn");
+  };
+
+  const saveDefaultRepo = async () => {
+    setConfigSaving(true);
+    try {
+      const result = await adminFetch("/admin/settings", { method: "PATCH", body: JSON.stringify({ defaultRepoUrl: repoDraft }) });
+      setDefaultRepo(result.defaultRepoUrl);
+      setRepoDraft(result.defaultRepoUrl);
+      showToast("✅ Default repository updated for future deployments.", "success");
+    } catch (error: unknown) {
+      showToast(`❌ ${(error as Error).message}`, "error");
+    } finally {
+      setConfigSaving(false);
+    }
+  };
+
+  const createPromo = async () => {
+    if (!newPromoCode.trim()) return;
+    setConfigSaving(true);
+    try {
+      const promo = await adminFetch("/admin/promos", {
+        method: "POST",
+        body: JSON.stringify({ code: newPromoCode, maxUses: Number(newPromoMaxUses), maxUsesPerUser: Number(newPromoPerUser) }),
+      });
+      setPromos((previous) => [...previous, promo]);
+      setNewPromoCode("");
+      showToast("✅ Promo code created.", "success");
+    } catch (error: unknown) {
+      showToast(`❌ ${(error as Error).message}`, "error");
+    } finally {
+      setConfigSaving(false);
+    }
+  };
+
+  const togglePromo = async (promo: PromoItem) => {
+    try {
+      const updated = await adminFetch(`/admin/promos/${promo.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ disabled: !promo.disabled }),
+      });
+      setPromos((previous) => previous.map((item) => item.id === promo.id ? updated : item));
+    } catch (error: unknown) {
+      showToast(`❌ ${(error as Error).message}`, "error");
+    }
   };
 
   const botAction = useCallback(async (id: number, act: "start" | "stop" | "restart", name: string) => {
@@ -993,9 +1130,10 @@ function MyBotsPanel({ showToast, socket }: { showToast: (msg: string, type?: st
     if (isAdmin) setAdminStats((s) => s ? { ...s, total: 0, online: 0, offline: 0 } : s);
   };
 
-  const myBots = isAdmin ? bots : bots;
-  const online = myBots.filter(b => b.status === "online").length;
-  const offline = myBots.filter(b => b.status !== "online").length;
+  const myBots = bots;
+  const online = isAdmin ? (adminStats?.online ?? 0) : (publicStats?.online ?? 0);
+  const offline = isAdmin ? (adminStats?.offline ?? 0) : (publicStats?.offline ?? 0);
+  const totalBots = isAdmin ? (adminStats?.total ?? myBots.length) : (publicStats?.total ?? myBots.length);
 
   return (
     <div>
@@ -1057,12 +1195,44 @@ function MyBotsPanel({ showToast, socket }: { showToast: (msg: string, type?: st
         </div>
       )}
 
+      {isAdmin && (
+        <div className="inner-box" style={{ marginBottom: 14 }}>
+          <div className="section-title"><i className="fas fa-sliders" /> Hosting Controls</div>
+          <div className="input-group">
+            <label>Default Railway GitHub Repository</label>
+            <div className="promo-row">
+              <input type="url" value={repoDraft} onChange={(e) => setRepoDraft(e.target.value)} />
+              <button className="verify-btn" onClick={saveDefaultRepo} disabled={configSaving}>Save</button>
+            </div>
+          </div>
+          <div style={{ fontSize: 11, color: "var(--text-light)", marginBottom: 10 }}>Future deployments use this repository. Existing Railway services remain unchanged.</div>
+          <div className="input-group">
+            <label>Create Promo Code</label>
+            <div style={{ display: "grid", gridTemplateColumns: "1.3fr .8fr .8fr auto", gap: 6 }}>
+              <input type="text" placeholder="CODE" value={newPromoCode} onChange={(e) => setNewPromoCode(e.target.value)} />
+              <input type="number" min="1" placeholder="Total" value={newPromoMaxUses} onChange={(e) => setNewPromoMaxUses(e.target.value)} />
+              <input type="number" min="1" placeholder="Per user" value={newPromoPerUser} onChange={(e) => setNewPromoPerUser(e.target.value)} />
+              <button className="verify-btn" onClick={createPromo} disabled={configSaving}>Add</button>
+            </div>
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+            {promos.map((promo) => (
+              <div key={promo.id} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 11, color: "var(--text-light)" }}>
+                <strong style={{ color: "var(--text)", flex: 1 }}>{promo.code}</strong>
+                <span>{promo.usedCount}/{promo.maxUses} total · {promo.maxUsesPerUser}/user</span>
+                <button className="verify-btn" onClick={() => togglePromo(promo)}>{promo.disabled ? "Enable" : "Disable"}</button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Stats row */}
       <div style={{ display: "flex", gap: 12, marginBottom: 16 }}>
         {[
           { val: online, color: "var(--success)", label: "🟢 Online" },
           { val: offline, color: "var(--danger)", label: "🔴 Offline" },
-          { val: myBots.length, color: "var(--text)", label: "📦 Total" },
+          { val: totalBots, color: "var(--text)", label: "📦 Total" },
         ].map((s, i) => (
           <div key={i} className="inner-box" style={{ flex: 1, padding: 14, textAlign: "center", marginBottom: 0 }}>
             <div style={{ fontSize: 26, fontWeight: 800, color: s.color }}>{s.val}</div>

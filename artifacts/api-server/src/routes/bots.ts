@@ -4,9 +4,15 @@ import { bots, deployments, deploymentLogs } from "@workspace/db/schema";
 import { eq, and, desc } from "drizzle-orm";
 import { emitBotStatus } from "../lib/socket.js";
 import { restartBot, removeBotInstance, startBot, stopBot } from "../lib/runner.js";
+import { deleteRailwayService, railwayAction } from "../lib/railway.js";
 import { z } from "zod";
 
 const router = Router();
+
+function publicBot(bot: typeof bots.$inferSelect) {
+  const { appstate: _appstate, telegramToken: _telegramToken, adminUid: _adminUid, ...safe } = bot;
+  return { ...safe, hasCookie: Boolean(bot.appstate), hasTelegramToken: Boolean(bot.telegramToken) };
+}
 
 // Get own bots (session-scoped — users ONLY see their own bots)
 router.get("/bots", async (req, res): Promise<void> => {
@@ -16,10 +22,16 @@ router.get("/bots", async (req, res): Promise<void> => {
     return;
   }
   const result = await db.select().from(bots).where(eq(bots.sessionId, sessionId));
-  res.json(result);
+  res.json(result.map(publicBot));
 });
 
-// Runtime logs written by the real bot runner.
+router.get("/bots/stats", async (_req, res) => {
+  const result = await db.select({ status: bots.status }).from(bots);
+  const online = result.filter((bot) => bot.status === "online").length;
+  res.json({ total: result.length, online, offline: result.length - online });
+});
+
+// Runtime logs written by Railway's real deployment API.
 router.get("/bots/logs", async (req, res) => {
   const sessionId = req.headers["x-session-id"] as string;
   if (!sessionId) {
@@ -42,45 +54,8 @@ router.get("/bots/logs", async (req, res) => {
   res.json(result.reverse());
 });
 
-router.post("/bots", async (req, res): Promise<void> => {
-  const sessionId = req.headers["x-session-id"] as string;
-  if (!sessionId) {
-    res.status(400).json({ error: "Session ID required" });
-    return;
-  }
-
-  const schema = z.object({
-    botType: z.string().default("facebook"),
-    botName: z.string().min(1),
-    prefix: z.string().default("!"),
-    ownerName: z.string().optional(),
-    adminUid: z.string().optional(),
-    appstate: z.string().optional(),
-    telegramToken: z.string().optional(),
-    language: z.string().default("en"),
-    forkedRepoUrl: z.string().optional(),
-    renderDeployUrl: z.string().optional(),
-  });
-
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: "Invalid data" });
-    return;
-  }
-
-  const [bot] = await db.insert(bots).values({
-    sessionId,
-    ...parsed.data,
-    status: "offline",
-  }).returning();
-  await db.insert(deployments).values({
-    botId: bot.id,
-    sessionId,
-    platform: "local",
-    status: "created",
-  });
-
-  res.json(bot);
+router.post("/bots", async (_req, res): Promise<void> => {
+  res.status(410).json({ error: "Direct bot creation is disabled. Use the promo-protected Railway deploy flow." });
 });
 
 // Delete own bot permanently (no recovery)
@@ -98,6 +73,7 @@ router.delete("/bots/:id", async (req, res): Promise<void> => {
     return;
   }
 
+  if (bot.railwayServiceId) await deleteRailwayService(bot);
   await removeBotInstance(bot);
   // Delete related records first (FK constraints)
   const deploys = await db.select().from(deployments).where(eq(deployments.botId, botId));
@@ -143,6 +119,34 @@ router.post("/bots/:id/action", async (req, res): Promise<void> => {
       await db.insert(deploymentLogs).values({ deploymentId: latest.id, level, message });
     }
   };
+
+  if (bot.railwayServiceId) {
+    try {
+      const result = await railwayAction(bot, parsed.data);
+      const [latest] = await db.select().from(deployments)
+        .where(and(eq(deployments.botId, botId), eq(deployments.sessionId, sessionId)))
+        .orderBy(desc(deployments.startedAt)).limit(1);
+      if (latest) {
+        await db.update(deployments).set({
+          status: parsed.data === "stop" ? "stopped" : "running",
+          railwayDeploymentId: result.deploymentId,
+          completedAt: parsed.data === "stop" ? new Date() : null,
+        }).where(eq(deployments.id, latest.id));
+        await db.insert(deploymentLogs).values({
+          deploymentId: latest.id,
+          level: "info",
+          message: parsed.data === "stop" ? "[RAILWAY] Stop requested." : `[RAILWAY] ${parsed.data} requested.`,
+        });
+      }
+      const status = parsed.data === "stop" ? "offline" : "restarting";
+      await db.update(bots).set({ status, railwayDeploymentId: result.deploymentId }).where(eq(bots.id, botId));
+      emitBotStatus(sessionId, botId, status);
+      res.json({ success: true, status });
+    } catch (error: unknown) {
+      res.status(502).json({ error: error instanceof Error ? error.message : "Railway action failed." });
+    }
+    return;
+  }
 
   if (parsed.data === "stop") {
     await stopBot(bot, writer);

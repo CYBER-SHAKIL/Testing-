@@ -76,33 +76,3 @@ export async function validateRepoUrl(repoUrl: string): Promise<RepoInfo> {
   };
 }
 
-/**
- * Generate a Render one-click deploy URL from a GitHub repo URL.
- */
-export function generateRenderDeployUrl(repoHtmlUrl: string): string {
-  const clean = repoHtmlUrl.replace(/\.git$/, "");
-  return `https://render.com/deploy?repo=${clean}`;
-}
-
-/**
- * Generate a render.yaml content string for the bot repo.
- */
-export function generateRenderYaml(botName: string, prefix: string): string {
-  const serviceName = botName.replace(/[^a-zA-Z0-9-]/g, "-").toLowerCase().slice(0, 40) || "shakil-bot";
-  return `services:
-  - type: web
-    name: ${serviceName}
-    env: node
-    plan: free
-    buildCommand: npm install
-    startCommand: node index.js
-    autoDeploy: false
-    envVars:
-      - key: BOT_NAME
-        value: "${botName}"
-      - key: PREFIX
-        value: "${prefix}"
-      - key: NODE_ENV
-        value: production
-`;
-}
